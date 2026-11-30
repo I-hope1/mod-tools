@@ -219,7 +219,7 @@ public abstract class WFunction<T> {
 			 MenuBuilder.showMenuList(getMenuLists(this, this::mergeList));
 		 }));
 		newButton("Filter", Icon.filtersSmall, HopeStyles.flatt, () -> {
-			JSRequest.requestForSelection(mergeList(), null, boolf -> {
+			JSRequest.requestForSelection(mergeList(), null, Boolf.class, boolf -> {
 				int size = select.sum(seq -> seq.size);
 				select.each(seq -> {
 					var b    = ((Boolf<T>) boolf);

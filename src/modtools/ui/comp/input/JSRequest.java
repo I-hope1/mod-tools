@@ -24,8 +24,11 @@ public class JSRequest {
 		TextAreaTab area = new TextAreaTab("", false);
 		String      log;
 		boolean     notHideAuto;
+		Class<R>    desiredType;
 
-		void buildButtons(ConsT<R, Throwable> callback) {
+		void buildButtons(Class<R> desiredType, ConsT<R, Throwable> callback) {
+			this.desiredType = desiredType;
+
 			buttons.check("@jsrequest.nothideauto", b -> notHideAuto = b).checked(_ -> notHideAuto)
 			 .colspan(3).padRight(100f).get().left();
 			buttons.margin(6, 8, 6, 8);
@@ -63,10 +66,19 @@ public class JSRequest {
 				log = "";
 				Core.app.post(this::keepInStage);
 			});
+			// 只注册一次：Window.hidden 是 addListener，buildButtons 每次打开都会调用，
+			// 注册在里面会让监听器随打开次数无限累积
+			hidden(() -> {
+				log = null;
+				this.desiredType = null;
+			});
 		}
 		public Object eval() {
-			Object o = cx.evaluateString(scope, area.getText(), "mini_console.js", 1);
-			return CAST.unwrap(o);
+			Class<?> type = desiredType != null ? desiredType : Object.class;
+			Object   raw  = cx.getFactory().call(cx ->
+				cx.evaluateString(scope, area.getText(), "mini_console.js", 1));
+			// 按目标类型转换，函数→接口的适配要在 top call 作用域里做（见 CAST#castTopCall）
+			return CAST.unwrap(CAST.castTopCall(cx, scope, raw, type));
 		}
 	}
 
@@ -80,51 +92,49 @@ public class JSRequest {
 	public static Label tips;
 
 	/** for field */
-	public static <R> void requestForField(Object value, Object self, ConsT<R, Throwable> callback) {
+	public static <R> void requestForField(Object value, Object self,Class<R> expect, ConsT<R, Throwable> callback) {
 		tips.setText(IntUI.tips("jsrequest.field"));
-		request0(callback, self, "p1", value);
+		request0(callback, expect, self, "p1", value);
 	}
 	/** for field */
-	public static <R> void requestForMethod(Object value, Object self, ConsT<R, Throwable> callback) {
+	public static <R> void requestForMethod(Object value, Object self,Class<R> expect, ConsT<R, Throwable> callback) {
 		tips.setText(IntUI.tips("jsrequest.method", "" + value));
-		request0(callback, self, "m0", value);
+		request0(callback, expect, self, "m0", value);
 	}
 	/** for display */
-	public static <R> void requestForDisplay(Object value, Object self, ConsT<R, Throwable> callback) {
+	public static <R> void requestForDisplay(Object value, Object self, Class<R> expect, ConsT<R, Throwable> callback) {
 		tips.setText(IntUI.tips("jsrequest.display"));
-		request0(callback, self, "sp", value);
+		request0(callback, expect, self, "sp", value);
 	}
 
 	/** for selection */
-	public static <R> void requestForSelection(Object value, Object self, ConsT<R, Throwable> callback) {
+	public static <R> void requestForSelection(Object value, Object self, Class<R> expect, ConsT<R, Throwable> callback) {
 		tips.setText(IntUI.tips("jsrequest.selection"));
-		request0(callback, self, "list", value);
+		request0(callback, expect, self, "list", value);
 	}
 
 	public static <R> void requestFor(Object self, Class<R> expect, ConsT<R, Throwable> callback) {
 		tips.setText(IntUI.tips("jsrequest.any", expect.getSimpleName()));
-		request0(v -> {
-			callback.get(as(ScriptRuntime.doTopCall((_, _, _, _) -> Context.jsToJava(v, expect),
-			 cx, scope, null, null, false)));
-		}, self);
+		request0(v -> callback.get(as(v)), expect, self);
 	}
 	/**
 	 * 请求js
-	 * @param callback 提供js执行的返回值
-	 * @param self     this指针，用于js绑定
-	 * @param args     每两个为一组，一个String（key），一个Object（value）
+	 * @param callback    提供js执行的返回值
+	 * @param desiredType 期望的 Java 类型，求值结果会按它转换（函数可转成 SAM 接口）
+	 * @param self        this指针，用于js绑定
+	 * @param args        每两个为一组，一个String（key），一个Object（value）
 	 */
-	public static <R> void request0(ConsT<R, Throwable> callback, Object self, Object... args) {
+	public static <R> void request0(ConsT<R, Throwable> callback, Class<R> desiredType, Object self, Object... args) {
 		// resetScope();
 		Scriptable parent = wrapper(self != null && Tester.wrap(self) instanceof Scriptable sc ? sc : null, args);
 
-		JSRequestWindow<?> window = JSRequest.window;
+		JSRequestWindow<R> window = as(JSRequest.window);
 		window.show().setPosition(mouseVec, Align.center);
 		window.buttons.clearChildren();
 
 		window.area.syntax = new JSSyntax(window.area, parent);
 		scope = parent;
-		window.buildButtons(as(callback));
+		window.buildButtons(desiredType, callback);
 	}
 
 	public static Scriptable wrapper(Scriptable self) {

@@ -879,7 +879,7 @@ public class ShowInfoWindow extends Window implements IDisposable, DrawExecutor 
 				dealInvokeResult(m.invoke(o), cell, l);
 				return;
 			}
-			JSRequest.<NativeArray>requestForMethod(m, o, arr -> {
+			JSRequest.requestForMethod(m, o, NativeArray.class, arr -> {
 				dealInvokeResult(invokeForMethod(o, m, l, arr,
 				 args -> m.invoke(o, args)), cell, l);
 			});
@@ -894,7 +894,7 @@ public class ShowInfoWindow extends Window implements IDisposable, DrawExecutor 
 			}
 			if (!l.isStatic) handle = handle.bindTo(o);
 			MethodHandle finalHandle = handle;
-			JSRequest.<NativeArray>requestForMethod(handle, o, arr -> {
+			JSRequest.requestForMethod(handle, o, NativeArray.class, arr -> {
 				dealInvokeResult(invokeForMethod(o, m, l, arr,
 				 finalHandle::invokeWithArguments
 				), cell, l);
@@ -911,7 +911,7 @@ public class ShowInfoWindow extends Window implements IDisposable, DrawExecutor 
 			if (noParam) {
 				if (o != null) init.invoke(o);
 			} else {
-				JSRequest.<NativeArray>requestForMethod(ctor, o, arr -> {
+				JSRequest.requestForMethod(ctor, o, NativeArray.class, arr -> {
 					init.bindTo(o).invokeWithArguments(convertArgs(arr, ctor.getParameterTypes()));
 				});
 			}
@@ -924,7 +924,7 @@ public class ShowInfoWindow extends Window implements IDisposable, DrawExecutor 
 				JSFunc.copyValue("Instance", handle.invoke());
 				return;
 			}
-			JSRequest.<NativeArray>requestForMethod(ctor, o, arr -> {
+			JSRequest.requestForMethod(ctor, o, NativeArray.class, arr -> {
 				JSFunc.copyValue("Instance", handle.invokeWithArguments(
 				 convertArgs(arr, ctor.getParameterTypes())
 				));

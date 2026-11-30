@@ -20,7 +20,7 @@ public class ArrayItemLabel<T> extends ValueLabel {
 		Seq<MenuItem> list   = new Seq<>();
 		basicMenuLists(list);
 		list.add(MenuItem.with("selection.set", Icon.editSmall, "@selection.reset", () -> {
-			JSRequest.requestForField(val, arr, o -> setNewVal(type.cast(o)));
+			JSRequest.requestForField(val, arr, type, this::setNewVal);
 		}));
 		return list;
 	}

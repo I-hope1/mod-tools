@@ -113,7 +113,7 @@ public class FieldValueLabel extends ReflectValueLabel {
 		basicMenuLists(list);
 		if (isValid()) {
 			list.add(MenuItem.with("selection.set", Icon.editSmall, "@selection.reset", () -> {
-				JSRequest.requestForField(val, obj, o -> setFieldValue(type.cast(o)));
+				JSRequest.requestForField(val, obj, type, this::setFieldValue);
 			}));
 		}
 		return list;

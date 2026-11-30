@@ -99,7 +99,8 @@ public class Syntax {
 		lastTask = null;
 		reset();
 
-		outerTask.init();
+		// drawable == null 是纯文本解析模式，outerTask 也可能没装（基类 Syntax）
+		if (outerTask != null) outerTask.init();
 		for (DrawTask drawTask : taskArr) {
 			drawTask.init();
 		}
@@ -116,7 +117,7 @@ public class Syntax {
 			c = displayText.charAt(i);
 			newLine = c == '\n';
 
-			if (i <= drawable.cursor()) cursorTask = cTask;
+			if (drawable != null && i <= drawable.cursor()) cursorTask = cTask;
 			if (outerTask != null) outerTask.draw(i);
 
 			if (cTask == null) {
@@ -157,10 +158,12 @@ public class Syntax {
 
 	private int drawAndReset(int i) {
 		cTask.drawText(i);
-		if (outerTask != null) outerTask.after(i);
 		if (!cTask.withdraw) {
 			reset();
 		} else cTask.withdraw = false;
+		// 放在 lastTask 更新之后：after 里的语义状态机拿到的是「刚画完的那个任务」。
+		// 这也是文本最后一个字符的唯一处理时机——它后面没有下一个循环来补。
+		if (outerTask != null) outerTask.after(i);
 		return i + 1;
 	}
 
@@ -177,6 +180,10 @@ public class Syntax {
 		final void reset() {}
 		final boolean isFinished() { return false; }
 		public boolean draw(int i) { return false; }
+		/**
+		 * 一个任务段画完后的回调（此时 {@code lastTask} 已经指向它，{@code lastIndex == i + 1}）。
+		 * 语义层的符号状态机放在这里跑，文本最后一个字符也能被处理到。
+		 */
 		public void after(int i) {}
 		public final void drawText(int i) {}
 	}
@@ -281,8 +288,10 @@ public class Syntax {
 		@Override
 		boolean draw(int i) {
 			if (body) {
-				if (multi ? (lastChar == '*' && c == '/')
-				 : (c == '\n' || i + 1 >= len)) {
+				// 开头的 `/*` 已经占掉两个字符，最短的闭合注释是 `/**/`（结尾斜杠在 opened + 3）。
+				// 只判 lastChar == '*' 会把 `/*/` 的第三个字符当成闭合。
+				if (multi ? (lastChar == '*' && c == '/' && i - lastIndex >= 3)
+				          : (c == '\n' || i + 1 >= len)) {
 					finished = true;
 				}
 				return true;
@@ -298,6 +307,12 @@ public class Syntax {
 	}
 
 	public class DrawString extends DrawTask {
+		/**
+		 * 支持单/双引号与反引号。值表示引号内的换行是否把字符串继续下去。
+		 * <p>
+		 * 反引号也是 {@code false}（单行）：Mindustry 带的旧版 Rhino 不支持跨行模板字符串，
+		 * 编辑器按「这行结束」处理，和真正能编译的语法保持一致。
+		 */
 		public static final IntMap<Boolean> chars = IntMap.of('\'', false, '"', false, '`', false);
 		public static final IntSet escapeSet = IntSet.with('n', 'b', 'c', 'r', 't', 'f', '\\', '"', '\'', '`');
 		public              int               textColor, escapeColor;
@@ -316,6 +331,7 @@ public class Syntax {
 			color.set(textColor);
 			leftQuote = rightQuote = false;
 			escape = inUnicode = false;
+			backslashRun = 0;
 		}
 		@Override
 		boolean isFinished() { return rightQuote; }
@@ -324,9 +340,12 @@ public class Syntax {
 		boolean escape;
 		boolean inUnicode;
 		int     lastUnicodeIndex;
+		/** 当前字符前面连续反斜杠的个数：只有偶数个时，引号才是真的收尾引号 */
+		int     backslashRun;
 		@Override
 		boolean draw(int i) {
 			if (!leftQuote) return searchQuote(i);
+			backslashRun = lastChar == '\\' ? backslashRun + 1 : 0;
 			if (inUnicode) {
 				color.set(escapeColor);
 				withdraw = true;
@@ -355,7 +374,9 @@ public class Syntax {
 			}
 			if (color.rgba() != textColor) color.set(textColor);
 			if (checkEscape(i)) return true;
-			if ((lastChar != '\\' && quote == c) || (c == '\n' && !map.get(quote))) rightQuote = true;
+			// 已经被转义的字符走上面的 escape 分支，能到这里就是普通字符；
+			// 引号前面有偶数个反斜杠才是收尾（`"abc\\"` 里的收尾引号前面有两个）。
+			if ((quote == c && (backslashRun & 1) == 0) || (c == '\n' && !map.get(quote))) rightQuote = true;
 			return true;
 		}
 		private boolean checkEscape(int i) {

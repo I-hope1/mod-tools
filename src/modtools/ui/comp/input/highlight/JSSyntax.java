@@ -127,8 +127,17 @@ public class JSSyntax extends Syntax {
 	final Seq<LocalScope> scopeStack            = new Seq<>();
 	final LocalScope      rootScope             = new LocalScope();
 	final Seq<String>     pendingFunctionParams = new Seq<>();
-	/** 等待 '{' 的箭头函数参数：名字 → 从被调方法泛型实参推出来的类型对象 */
+	/** 等待 '{' 的箭头函数参数：名字 → 从被调方法泛型实参推出来的类型对象（推不出来时值为 null） */
 	final ObjectMap<String, Object> pendingArrowParams = new ObjectMap<>();
+	/**
+	 * 每压入一层 {@link LocalScope} 时记下当时的括号深度。
+	 * <p>
+	 * `}` 只有对得上才弹：解构目标 `let {a = 1} = obj` 里的 `{}` 和对象字面量的 `{}`
+	 * 会走同一条符号流，只看「声明阶段」区分不出谁该弹栈。
+	 */
+	final IntSeq scopeBraceDepths = new IntSeq();
+	/** 表达式机身箭头函数（`d => expr`）的作用域，值 = 开始时的括号深度 */
+	final IntSeq arrowExprDepths = new IntSeq();
 	/** `let v = ...` 里刚声明、还没等到右值的名字 */
 	String  pendingDeclName;
 	/** 声明语句开始时的括号深度：区分「声明项之间的逗号」和「调用/字面量里的逗号」 */
@@ -338,17 +347,31 @@ public class JSSyntax extends Syntax {
 	}
 
 	/**
-	 * token 前面（跳过空白）是不是 '.'。
+	 * index 之前（跳过空白）是不是字符 ch。
 	 * <p>
 	 * 用文本判断而不是 {@code operatesSymbol.lastSymbol}：括号字符归 {@code bracketsSymbol} 管，
 	 * 不会清掉 {@code operatesSymbol} 里更早的 '.'，于是 {@code a.b(inner.c)} 的 {@code inner}
 	 * 会被误当成属性名跳过。
 	 */
-	/** index 之前（跳过空白）是不是字符 ch */
 	private boolean precededBy(int index, char ch) {
 		int i = index;
 		while (i > 0 && Character.isWhitespace(displayText.charAt(i - 1))) i--;
 		return i > 0 && displayText.charAt(i - 1) == ch;
+	}
+
+	/**
+	 * token 是否紧跟在关键字 word 后面（中间只允许空白）。
+	 * <p>
+	 * 只看 {@code task.lastToken} 不够：中间隔着的符号不会产生 token，`function() {}; bar()`
+	 * 里的 bar 也会看到 lastToken == "function"。这里用文本位置确认两个 token 相邻。
+	 */
+	private boolean followsKeyword(DrawToken task, String word) {
+		if (!word.equals(task.lastToken)) return false;
+		int start = task.lastIndex;
+		while (start > 0 && Character.isWhitespace(displayText.charAt(start - 1))) start--;
+		int wordStart = start - word.length();
+		if (wordStart < 0 || !displayText.regionMatches(wordStart, word, 0, word.length())) return false;
+		return wordStart == 0 || isWordBreak(displayText.charAt(wordStart - 1));
 	}
 
 	/** token 后面（允许空白）是不是 {@code =>}，即它是箭头函数的参数 */
@@ -370,10 +393,11 @@ public class JSSyntax extends Syntax {
 	 task -> {
 		 DrawCompletion completion = (DrawCompletion) outerTask;
 		 String         token      = task.token;
-		 String         lastToken  = task.lastToken;
 
 		 // 1. Function declaration name
-		 if ("function".equals(lastToken)) {
+		 //    必须紧跟着 function 关键字：`function() {}; bar()` 里 bar 和 function 之间隔着
+		 //    `() {};`，中间没有 token 经过，只看 lastToken 会把 bar 当成函数名
+		 if (followsKeyword(task, "function")) {
 			 addLocalFunction(token);
 			 completion.state = DrawCompletion.ParseState.AWAITING_PARAMS_START;
 			 currentDeclType = DeclType.NONE;
@@ -428,14 +452,17 @@ public class JSSyntax extends Syntax {
 			 }
 		 }
 
-		 // 5. Arrow parameter: `d => ...`。类型只能从被调方法的泛型实参推出来
+		 // 5. Arrow parameter: `d => ...`。类型只能从被调方法的泛型实参推出来。
+		 //    推不出来（JS 回调/重载歧义）也要把名字记进作用域：它仍然是局部变量，只是没有成员可补
 		 if (followedByArrow(task)) {
-			 Object type = completion.arrowParamObject();
-			 if (type != null) pendingArrowParams.put(token, type);
+			 pendingArrowParams.put(token, completion.arrowParamObject());
 			 return c_localvar;
 		 }
 
 		 // 6. Usage of defined local identifiers
+		 //    '.' 之后是属性名，要沿 currentObject 解析（Rule 2 的 dealJSProp），
+		 //    不能被同名局部变量截胡：`obj.x` 里的 x 不是那个局部 x
+		 if (precededBy(task.lastIndex, '.')) return null;
 		 Object bound = findBoundLocal(token);
 		 if (bound != null) {
 			 currentObject = bound;
@@ -616,11 +643,12 @@ public class JSSyntax extends Syntax {
 			currentObject = customScope;
 			lastCursorObjIndex = -1;
 			cursorObj = null;
-			lastTokenStackSize = -1;
 
 			scopeStack.clear();
 			rootScope.clear();
 			scopeStack.add(rootScope);
+			scopeBraceDepths.clear();
+			arrowExprDepths.clear();
 			pendingFunctionParams.clear();
 			pendingArrowParams.clear();
 			beginDecl(DeclType.NONE);
@@ -675,8 +703,8 @@ public class JSSyntax extends Syntax {
 			Type[] args = p.getActualTypeArguments();
 			return args.length == 1 && args[0] instanceof Class<?> c ? c : null;
 		}
-		private       int              lastTokenStackSize;
 		private void forToken(int i) {
+			// after(i) 传进来的是「符号字符后一位」，字符下标是 i - 1
 			if (!(lastTask == operatesSymbol || lastTask == bracketsSymbol)) return;
 			// lastTask 是「上一个被吃掉的字符」，drawText 把它的 lastIndex 停在字符后一位，
 			// 所以只在紧邻的下一格算一次。符号后面跟空白时 lastTask 不会变，重复处理会把
@@ -731,22 +759,36 @@ public class JSSyntax extends Syntax {
 					fnScope.vars.addAll(pendingFunctionParams);
 					pendingFunctionParams.clear();
 					scopeStack.add(fnScope);
+					scopeBraceDepths.add(bracketDepth());
 				} else if (!pendingArrowParams.isEmpty()) {
 					LocalScope arrowScope = new LocalScope();
 					for (String name : pendingArrowParams.keys()) {
 						arrowScope.vars.add(name);
-						arrowScope.bound.put(name, pendingArrowParams.get(name));
+						Object type = pendingArrowParams.get(name);
+						if (type != null) arrowScope.bound.put(name, type);
 					}
 					pendingArrowParams.clear();
 					scopeStack.add(arrowScope);
+					scopeBraceDepths.add(bracketDepth());
 				} else if (currentDeclType == DeclType.NONE || currentDeclPhase != DeclPhase.ID) {
 					scopeStack.add(new LocalScope());
+					scopeBraceDepths.add(bracketDepth());
 				}
 			}
 			if (c == '}') {
-				if (scopeStack.size > 1 && (currentDeclType == DeclType.NONE || currentDeclPhase != DeclPhase.ID)) {
-					scopeStack.pop();
+				// 只有压栈时记过深度的 '{' 才弹：解构目标 `let {a = 1} = obj` 里的 '}'
+				// 和对象字面量一样都走符号流，但前者从来没压过栈，不能弹掉外层作用域。
+				if (!scopeBraceDepths.isEmpty() && scopeBraceDepths.peek() == bracketDepth() + 1) {
+					scopeBraceDepths.pop();
+					if (scopeStack.size > 1) scopeStack.pop();
 				}
+			}
+
+			// `=>`：表达式机身的箭头函数没有花括号，参数作用域从这里立刻开始。
+			// 以 '{' 开头的是块机身，交给上面的 '{' 分支（pendingArrowParams 在那里消费）。
+			if (c == '=' && i < len && displayText.charAt(i) == '>' && !pendingArrowParams.isEmpty()) {
+				int bodyStart = skipWhitespace(i + 1);
+				if (bodyStart < len && displayText.charAt(bodyStart) != '{') pushArrowExprScope();
 			}
 
 			if (c == '=') {
@@ -770,6 +812,9 @@ public class JSSyntax extends Syntax {
 							// 只有和声明同一层的逗号才是声明项分隔符，`f(a, b)` 里的不是
 							bindDeclValue();
 							currentDeclPhase = DeclPhase.ID;
+							// 下一项是新的右值：上一项「右值里有数组/对象字面量」的结论不能带过去，
+							// 否则 `let a = [1, 2], b = obj` 的 b 永远绑不上
+							declValueNested = false;
 						} else if (currentDeclPhase == DeclPhase.VALUE) {
 							// 数组字面量这一层的元素分隔符
 							if (collectingElements && bracketDepth() == declDepth + 1) declElements.add(currentObject);
@@ -785,7 +830,15 @@ public class JSSyntax extends Syntax {
 				}
 			}
 
-			if (c == ';' || (c == '=' && lastTokenStackSize == stack.size())
+			// 表达式机身的箭头函数作用域到表达式结束为止：同层或更外层的 , ; 换行，
+			// 以及跳出开始那一层的括号。嵌套在机身里的括号/对象字面量不会提前弹。
+			switch (c) {
+				case ',', ';' -> popArrowExprScopesAtOrAbove(bracketDepth());
+				case ')', ']', '}' -> popArrowExprScopesAbove(bracketDepth());
+				default -> { }
+			}
+
+			if (c == ';'
 			    || ((currentObject == NOT_FOUND || currentObject == Undefined.SCRIPTABLE_UNDEFINED) && c == '\n')) {
 				// 必须在 currentObject 被重置成作用域之前绑
 				if (c == ';') bindDeclValue();
@@ -838,13 +891,55 @@ public class JSSyntax extends Syntax {
 			}
 		}
 
-		public void after(int i) { }
+		/** 符号字符画完后紧接着处理它：forToken 认的是「字符后一位」的下标 */
+		public void after(int i) { forToken(i + 1); }
 
 		public boolean draw(int i) {
 			// 无分号的声明靠换行结束，这时才拿得到「换行」这个信号（forToken 里只有符号）
-			if (newLine) endDeclAtNewLine(i);
-			forToken(i);
+			if (newLine) {
+				endDeclAtNewLine(i);
+				endArrowExprAtNewLine(i);
+			}
 			return false;
+		}
+
+		/** 表达式机身的箭头函数参数进作用域，记下开始时的括号深度用于退出 */
+		private void pushArrowExprScope() {
+			LocalScope arrowScope = new LocalScope();
+			for (String name : pendingArrowParams.keys()) {
+				arrowScope.vars.add(name);
+				Object type = pendingArrowParams.get(name);
+				if (type != null) arrowScope.bound.put(name, type);
+			}
+			pendingArrowParams.clear();
+			scopeStack.add(arrowScope);
+			arrowExprDepths.add(bracketDepth());
+		}
+
+		private void popArrowExprScope() {
+			arrowExprDepths.pop();
+			if (scopeStack.size > 1) scopeStack.pop();
+		}
+
+		/** 深度 >= depth 的箭头作用域结束（同层逗号/分号/换行） */
+		private void popArrowExprScopesAtOrAbove(int depth) {
+			while (!arrowExprDepths.isEmpty() && arrowExprDepths.peek() >= depth) popArrowExprScope();
+		}
+
+		/** 深度 > depth 的箭头作用域结束（跳出了开始那一层括号） */
+		private void popArrowExprScopesAbove(int depth) {
+			while (!arrowExprDepths.isEmpty() && arrowExprDepths.peek() > depth) popArrowExprScope();
+		}
+
+		/**
+		 * 表达式机身的箭头函数在换行处结束（ASI）。下一行以运算符或点开头说明表达式
+		 * 还在继续——和 {@link #endDeclAtNewLine} 同一套判断。
+		 */
+		private void endArrowExprAtNewLine(int i) {
+			if (arrowExprDepths.isEmpty()) return;
+			int j = skipWhitespace(i + 1);
+			if (j < displayText.length() && ".,+-*/%&|^?:<>=!)".indexOf(displayText.charAt(j)) >= 0) return;
+			popArrowExprScopesAtOrAbove(bracketDepth());
 		}
 
 		/**

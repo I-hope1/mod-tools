@@ -1,6 +1,8 @@
+import arc.files.Fi;
 import arc.util.Reflect;
 import mindustry.Vars;
 import mindustry.core.Version;
+import mindustry.mod.ModClassLoader;
 import mindustry.mod.Mods;
 import mindustry.mod.Scripts;
 import modtools.ui.comp.input.highlight.JSSyntax;
@@ -339,6 +341,15 @@ class JSCompletionContextTest {
 			Reflect.set(Scripts.class, scripts, "context", cx);
 			Reflect.set(Scripts.class, scripts, "scope", scope);
 			Reflect.set(Mods.class, Vars.mods, "scripts", scripts);
+
+			// 文本末尾的 ')' 现在也会进符号状态机，Java 方法返回值推断会初始化 Constants.RHINO，
+			// 而 IntVars 的静态初始化要求 Vars.dataDirectory / Mods.mainLoader 已经就位。
+			Vars.dataDirectory = Fi.get("./build/tmp/mindustry_data");
+			Vars.dataDirectory.mkdirs();
+			ModClassLoader loader = new ModClassLoader(JSCompletionContextTest.class.getClassLoader());
+			Reflect.set(Mods.class, Vars.mods, "mainLoader", loader);
+			modtools.IntVars.dataDirectory = Vars.dataDirectory.child("mod_tools").child("b0kkihope");
+			modtools.IntVars.dataDirectory.mkdirs();
 		} catch (Throwable t) {
 			throw new IllegalStateException("Mindustry env setup failed", t);
 		}
